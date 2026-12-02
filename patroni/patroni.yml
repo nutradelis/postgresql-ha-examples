@@ -1,0 +1,45 @@
+# Minimal patroni.yml for Patroni 3.x/4.x with etcd v3.
+# Each node has its own file: change `name` and the `connect_address` values.
+# Everything under bootstrap.dcs is only used when the cluster is created.
+# Guide: https://www.highavailabilitydata.com/resources/patroni-postgresql?lang=en
+scope: pg-cluster
+name: pg1
+
+restapi:
+  listen: 0.0.0.0:8008
+  connect_address: 10.0.0.11:8008
+
+etcd3:
+  hosts: 10.0.0.21:2379,10.0.0.22:2379,10.0.0.23:2379
+
+bootstrap:
+  dcs:
+    ttl: 30
+    loop_wait: 10
+    retry_timeout: 10
+    maximum_lag_on_failover: 1048576
+    postgresql:
+      use_pg_rewind: true
+  initdb:
+    - encoding: UTF8
+    - data-checksums
+
+postgresql:
+  listen: 0.0.0.0:5432
+  connect_address: 10.0.0.11:5432
+  data_dir: /var/lib/postgresql/16/data
+  bin_dir: /usr/lib/postgresql/16/bin
+  authentication:
+    superuser:
+      username: postgres
+      password: CHANGE_ME
+    replication:
+      username: replicator
+      password: CHANGE_ME
+    rewind:
+      username: rewind_user
+      password: CHANGE_ME
+  pg_hba:
+    - local all all peer
+    - host replication replicator 10.0.0.0/24 scram-sha-256
+    - host all all 10.0.0.0/24 scram-sha-256
