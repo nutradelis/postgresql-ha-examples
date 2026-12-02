@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PostgreSQL quorum and split-brain simulator</title>
+<style>
+:root{--line-2:#2a3a52;--radius:14px;--surface:#0f1a2b;--bg-2:#0b1424;--text:#e6edf5;--muted:#9fb0c3;--teal:#2de2c4;--dim:#5f738a;--ok:#34d399;--warn:#fbbf24;--danger:#f87171}
+body{margin:0;background:#070d18;color:var(--text);font:16px/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+main{max-width:960px;margin:0 auto;padding:24px 16px} a{color:var(--teal)}
+.qs{margin:28px 0;padding:22px;border:1px solid var(--line-2);border-radius:var(--radius);background:var(--surface)}
+.qs-controls{display:flex;flex-wrap:wrap;gap:16px 28px;align-items:flex-end;margin-bottom:16px}
+.qs-field{display:flex;flex-direction:column;gap:6px;font-size:14px;color:var(--muted)}
+.qs-field select{background:var(--bg-2);color:var(--text);border:1px solid var(--line-2);border-radius:10px;padding:8px 10px;font:inherit;min-width:16em}
+.qs-toggles{display:flex;flex-wrap:wrap;gap:10px 20px;font-size:14px}
+.qs-toggles label{display:flex;align-items:center;gap:6px;cursor:pointer}
+.qs-stage{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:22px;align-items:center}
+.qs-stage svg{width:100%;height:auto;max-height:260px}
+.qs-result strong{font-size:20px;display:inline-block;margin-left:8px;vertical-align:middle}
+.qs-result p{margin:10px 0 0}
+.qs-votes,.qs-rto{font-size:14px;color:var(--muted)}
+.qs-light{display:inline-block;width:16px;height:16px;border-radius:50%;vertical-align:middle;background:var(--dim)}
+.qs-green{background:var(--ok);box-shadow:0 0 12px var(--ok)}.qs-yellow{background:var(--warn);box-shadow:0 0 12px var(--warn)}.qs-red{background:var(--danger);box-shadow:0 0 12px var(--danger)}
+.qs-toggles label[hidden]{display:none}
+</style></head><body><main>
+<h1>PostgreSQL quorum and split-brain simulator</h1>
+<p>Choose an architecture, switch nodes off or cut the network between them and see which side keeps accepting writes. Full explanation: <a href="https://www.highavailabilitydata.com/resources/postgresql-quorum-simulator?lang=en">PostgreSQL quorum simulator</a>.</p>
+<div class="qs" data-quorum data-labels="{&quot;topology&quot;:&quot;Architecture&quot;,&quot;topo_script&quot;:&quot;2 servers, failover by script or virtual IP (no consensus)&quot;,&quot;topo_two&quot;:&quot;2 servers with Patroni and etcd on both&quot;,&quot;topo_witness&quot;:&quot;2 servers + witness node (etcd only)&quot;,&quot;topo_three&quot;:&quot;3 database servers&quot;,&quot;sw_pg1&quot;:&quot;pg1 (primary) on&quot;,&quot;sw_pg2&quot;:&quot;pg2 (replica) on&quot;,&quot;sw_witness&quot;:&quot;etcd witness on&quot;,&quot;sw_pg3&quot;:&quot;pg3 on&quot;,&quot;sw_cut&quot;:&quot;Cut the network between pg1 and pg2&quot;,&quot;diagram&quot;:&quot;Cluster diagram&quot;,&quot;role_primary&quot;:&quot;primary&quot;,&quot;role_replica&quot;:&quot;replica&quot;,&quot;role_ro&quot;:&quot;read-only&quot;,&quot;st_ok&quot;:&quot;Running&quot;,&quot;st_failover&quot;:&quot;Automatic failover&quot;,&quot;st_noquorum&quot;:&quot;No quorum: writes stopped&quot;,&quot;st_split&quot;:&quot;Split-brain: two primaries&quot;,&quot;st_down&quot;:&quot;Service down&quot;,&quot;dt_ok&quot;:&quot;pg1 stays primary and pg2 replicates its changes.&quot;,&quot;dt_noreplica&quot;:&quot;pg1 keeps accepting writes, but it has no replica now: if it fails, there is nobody to hand the service to.&quot;,&quot;dt_split&quot;:&quot;Each server thinks the other one is down and both accept writes. When they reconnect, that data cannot be merged.&quot;,&quot;dt_script_failover&quot;:&quot;The script promotes pg2. It works if pg1 really failed, but it is the same mechanism that causes split-brain when only the network is cut.&quot;,&quot;dt_failover&quot;:&quot;pg2 has the etcd majority, takes the leader key and promotes itself.&quot;,&quot;dt_failover_fenced&quot;:&quot;pg1 has lost quorum and demotes itself to read-only; pg2 has the majority and is promoted. There are never two primaries.&quot;,&quot;dt_demoted&quot;:&quot;pg1 cannot see the etcd majority and demotes itself so as not to risk two primaries. Nobody can be promoted: a third vote or manual intervention is missing.&quot;,&quot;dt_noquorum&quot;:&quot;The replica does not have the etcd majority, so it is not promoted. A third vote or manual intervention is missing.&quot;,&quot;dt_alldown&quot;:&quot;No database server is left running.&quot;,&quot;votes&quot;:&quot;etcd members in contact: %a of %n (quorum: %q).&quot;,&quot;votes_none&quot;:&quot;No consensus store: each server decides on its own.&quot;,&quot;rto_patroni&quot;:&quot;With Patroni and its default values, failover takes between 26 and 49 s. In our tests with a frozen primary, the HighAvailabilityData console brought writes back in about 15–20 s.&quot;,&quot;rto_script&quot;:&quot;The time depends on the script and its checks.&quot;}"></div>
+<p style="margin-top:24px;font-size:14px;color:var(--muted)">By <a href="https://www.highavailabilitydata.com/?lang=en">HighAvailabilityData</a> · MIT licence.</p>
+</main><script>
+/* PostgreSQL quorum and split-brain simulator (/resources/postgresql-quorum-simulator). Browser only. */
+(function () {
+  'use strict';
+  var root = document.querySelector('[data-quorum]');
+  if (!root) return;
+  var L = {};
+  try { L = JSON.parse(root.getAttribute('data-labels') || '{}'); } catch (e) { return; }
+  function t(k) { return L[k] || k; }
+  function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+
+  // Topologies: etcd members (consensus) and whether a third machine exists.
+  var TOPO = {
+    script: { members: [], third: false },             // 2 servers, failover by script/VIP, no consensus
+    two: { members: ['pg1', 'pg2'], third: false },     // Patroni + etcd on the 2 servers only
+    witness: { members: ['pg1', 'pg2', 'w'], third: 'witness' }, // + etcd-only witness
+    three: { members: ['pg1', 'pg2', 'w'], third: 'pg3' }        // 3 database servers
+  };
+  var state = { topo: 'two', pg1: true, pg2: true, w: true, cut: false };
+
+  root.innerHTML =
+    '<div class="qs-controls">' +
+      '<label class="qs-field"><span>' + esc(t('topology')) + '</span><select data-k="topo">' +
+        ['script', 'two', 'witness', 'three'].map(function (k) { return '<option value="' + k + '"' + (k === state.topo ? ' selected' : '') + '>' + esc(t('topo_' + k)) + '</option>'; }).join('') +
+      '</select></label>' +
+      '<div class="qs-toggles">' +
+        '<label><input type="checkbox" data-k="pg1" checked> ' + esc(t('sw_pg1')) + '</label>' +
+        '<label><input type="checkbox" data-k="pg2" checked> ' + esc(t('sw_pg2')) + '</label>' +
+        '<label data-third><input type="checkbox" data-k="w" checked> <span data-third-label></span></label>' +
+        '<label><input type="checkbox" data-k="cut"> ' + esc(t('sw_cut')) + '</label>' +
+      '</div>' +
+    '</div>' +
+    '<div class="qs-stage"><svg viewBox="0 0 360 220" role="img" aria-label="' + esc(t('diagram')) + '" data-svg></svg>' +
+    '<div class="qs-result" aria-live="polite"><span class="qs-light" data-light></span><strong data-status></strong><p data-detail></p><p class="qs-votes" data-votes></p><p class="qs-rto" data-rto></p></div></div>';
+
+  var svg = root.querySelector('[data-svg]');
+  function node(x, y, label, up, role) {
+    var c = up ? (role === 'primary' ? '#2de2c4' : role === 'ro' ? '#fbbf24' : '#3b82f6') : '#5f738a';
+    return '<g><circle cx="' + x + '" cy="' + y + '" r="30" fill="' + c + '22" stroke="' + c + '" stroke-width="2"' + (up ? '' : ' stroke-dasharray="4 4"') + '/>' +
+      '<text x="' + x + '" y="' + (y + 5) + '" text-anchor="middle" font-size="14" fill="#e8f0f8">' + esc(label) + '</text>' +
+      (role ? '<text x="' + x + '" y="' + (y + 50) + '" text-anchor="middle" font-size="11" fill="' + c + '">' + esc(t('role_' + role)) + '</text>' : '') + '</g>';
+  }
+  function link(x1, y1, x2, y2, ok) {
+    return '<line x1="' + x1 + '" y1="' + y1 + '" x2="' + x2 + '" y2="' + y2 + '" stroke="' + (ok ? '#34d39999' : '#f87171') + '" stroke-width="2"' + (ok ? '' : ' stroke-dasharray="6 5"') + '/>';
+  }
+
+  // Up members that a given member can reach directly (itself included). Only pg1-pg2 can be cut.
+  function reach(m, topo) {
+    if (!state[m]) return 0;
+    return topo.members.filter(function (o) {
+      if (!state[o]) return false;
+      if (state.cut && ((m === 'pg1' && o === 'pg2') || (m === 'pg2' && o === 'pg1'))) return false;
+      return true;
+    }).length;
+  }
+  function hasQuorum(m, topo) {
+    if (!topo.members.length) return false;
+    var need = Math.floor(topo.members.length / 2) + 1;
+    // Raft: a group has a leader if some member reaches a majority; m is in it if it reaches that member.
+    var best = Math.max.apply(null, topo.members.map(function (x) {
+      if (!state[x]) return 0;
+      if (x !== m && state.cut && ((x === 'pg1' && m === 'pg2') || (x === 'pg2' && m === 'pg1'))) return 0;
+      return reach(x, topo);
+    }));
+    return state[m] && best >= need;
+  }
+
+  function evaluate() {
+    var topo = TOPO[state.topo], r = { roles: {} };
+    var need = topo.members.length ? Math.floor(topo.members.length / 2) + 1 : 0;
+    if (state.topo === 'script') {
+      // No consensus: each node decides alone.
+      if (state.pg1 && state.pg2 && state.cut) { r.level = 'red'; r.status = 'st_split'; r.detail = 'dt_split'; r.roles = { pg1: 'primary', pg2: 'primary' }; }
+      else if (state.pg1) { r.level = 'green'; r.status = 'st_ok'; r.detail = state.pg2 ? 'dt_ok' : 'dt_noreplica'; r.roles = { pg1: 'primary', pg2: state.pg2 ? 'replica' : null }; }
+      else if (state.pg2) { r.level = 'green'; r.status = 'st_failover'; r.detail = 'dt_script_failover'; r.roles = { pg2: 'primary' }; r.rto = 'rto_script'; }
+      else { r.level = 'yellow'; r.status = 'st_down'; r.detail = 'dt_alldown'; }
+      r.votes = t('votes_none');
+      return r;
+    }
+    var q1 = hasQuorum('pg1', topo), q2 = hasQuorum('pg2', topo);
+    var count = Math.max.apply(null, topo.members.map(function (m) { return reach(m, topo); }));
+    r.votes = t('votes').replace('%a', count).replace('%n', topo.members.length).replace('%q', need);
+    if (state.pg1 && q1) {
+      r.level = 'green'; r.status = 'st_ok'; r.detail = state.pg2 && !state.cut ? 'dt_ok' : 'dt_noreplica';
+      r.roles = { pg1: 'primary', pg2: state.pg2 ? 'replica' : null };
+    } else if (state.pg2 && q2) {
+      r.level = 'green'; r.status = 'st_failover'; r.detail = state.pg1 ? 'dt_failover_fenced' : 'dt_failover'; r.rto = 'rto_patroni';
+      r.roles = { pg2: 'primary', pg1: state.pg1 ? 'ro' : null };
+    } else if (state.pg1 || state.pg2 || (topo.third === 'pg3' && state.w)) {
+      r.level = 'yellow'; r.status = 'st_noquorum'; r.detail = state.pg1 ? 'dt_demoted' : 'dt_noquorum';
+      r.roles = { pg1: state.pg1 ? 'ro' : null, pg2: state.pg2 ? 'replica' : null };
+    } else { r.level = 'yellow'; r.status = 'st_down'; r.detail = 'dt_alldown'; }
+    return r;
+  }
+
+  function render() {
+    var topo = TOPO[state.topo];
+    var third = root.querySelector('[data-third]');
+    third.hidden = !topo.third;
+    if (topo.third) root.querySelector('[data-third-label]').textContent = t(topo.third === 'pg3' ? 'sw_pg3' : 'sw_witness');
+    var r = evaluate();
+    var g = link(90, 70, 270, 70, !state.cut);
+    if (topo.third) { g += link(90, 70, 180, 170, true) + link(270, 70, 180, 170, true); }
+    g += node(90, 70, 'pg1', state.pg1, state.pg1 ? r.roles.pg1 : null);
+    g += node(270, 70, 'pg2', state.pg2, state.pg2 ? r.roles.pg2 : null);
+    if (topo.third) g += node(180, 170, topo.third === 'pg3' ? 'pg3' : 'etcd', state.w, topo.third === 'pg3' && state.w ? 'replica' : null);
+    svg.innerHTML = g;
+    var light = root.querySelector('[data-light]');
+    light.className = 'qs-light qs-' + r.level;
+    root.querySelector('[data-status]').textContent = t(r.status);
+    root.querySelector('[data-detail]').textContent = t(r.detail);
+    root.querySelector('[data-votes]').textContent = r.votes || '';
+    root.querySelector('[data-rto]').textContent = r.rto ? t(r.rto) : '';
+  }
+
+  root.addEventListener('change', function (e) {
+    var k = e.target.getAttribute('data-k'); if (!k) return;
+    state[k] = e.target.type === 'checkbox' ? e.target.checked : e.target.value;
+    render();
+  });
+  render();
+})();
+
+</script></body></html>
